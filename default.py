@@ -725,6 +725,59 @@ def PlayYouTube(name,url,iconimage):
                 info = ydl.extract_info(url, download=False)
                 if 'url' in info:
                     streamURL = info['url']
+            if not streamURL:
+                print("KodiKaraoke: no stream URL; trying visionos fallback")
+                with youtube_dl.YoutubeDL({
+                    'format': 'best',
+                    'ignore_no_formats_error': 'true',
+                    'extractor_args': {'youtube': {'player_client': ['visionos']}},
+                }) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    info = info or {}
+                    streamURL = info.get('url') or ""
+                    if info.get('vcodec') == 'none' or info.get('acodec') == 'none':
+                        streamURL = ""
+                    if not streamURL:
+                        # HLS can expose separate audio/video renditions. Kodi
+                        # must receive their shared master, not an individual track.
+                        manifests = {}
+                        for fmt in info.get('formats') or []:
+                            manifest = fmt.get('manifest_url')
+                            if (fmt.get('protocol') not in ('m3u8', 'm3u8_native')
+                                    or not manifest or not manifest.startswith(('https://', 'http://'))
+                                    or not fmt.get('url') or fmt.get('has_drm')):
+                                continue
+                            manifests.setdefault(manifest, []).append(fmt)
+                        xbmc.log('KodiKaraoke: visionos formats: ' + ', '.join(
+                            '%s:%s:%s/%s' % (f.get('format_id'), f.get('protocol'),
+                                            f.get('vcodec'), f.get('acodec'))
+                            for f in info.get('formats') or []), xbmc.LOGINFO)
+                        for manifest, formats in manifests.items():
+                            video = next((f for f in reversed(formats)
+                                          if f.get('vcodec') not in (None, 'none')), None)
+                            audio = next((f for f in formats if f.get('vcodec') == 'none'
+                                          and f.get('acodec') != 'none'), None)
+                            if video is None or audio is None:
+                                continue
+                            # InputStream Adaptive is already installed on R-Cade.
+                            headers = urllib.parse.urlencode({
+                                k: v for k, v in (video.get('http_headers') or {}).items()
+                                if k.lower() in ('user-agent', 'referer', 'origin', 'accept', 'accept-language')
+                            })
+                            liz.setProperty('inputstream', 'inputstream.adaptive')
+                            if kodi_version < 22:
+                                liz.setProperty('inputstream.adaptive.manifest_type', 'hls')
+                                if headers:
+                                    liz.setProperty('inputstream.adaptive.manifest_headers', headers)
+                                    liz.setProperty('inputstream.adaptive.stream_headers', headers)
+                            elif headers:
+                                liz.setProperty('inputstream.adaptive.common_headers', headers)
+                            liz.setMimeType('application/vnd.apple.mpegurl')
+                            liz.setContentLookup(False)
+                            streamURL = manifest
+                            xbmc.log('KodiKaraoke: playing HLS master (video=%s, audio=%s)' % (
+                                video.get('format_id'), audio.get('format_id')), xbmc.LOGINFO)
+                            break
         except Exception as e:
             print("DEBUG: YoutubeDL ERROR:", str(e))
 
