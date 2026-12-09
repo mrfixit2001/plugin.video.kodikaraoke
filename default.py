@@ -759,23 +759,16 @@ def PlayYouTube(name,url,iconimage):
                                           and f.get('acodec') != 'none'), None)
                             if video is None or audio is None:
                                 continue
-                            # InputStream Adaptive is already installed on R-Cade.
+                            # Use Kodi's native FFmpeg HLS demuxer to avoid ISA audio-reader startup stalls on YouTube HLS.
                             headers = urllib.parse.urlencode({
                                 k: v for k, v in (video.get('http_headers') or {}).items()
                                 if k.lower() in ('user-agent', 'referer', 'origin', 'accept', 'accept-language')
                             })
-                            liz.setProperty('inputstream', 'inputstream.adaptive')
-                            if kodi_version < 22:
-                                liz.setProperty('inputstream.adaptive.manifest_type', 'hls')
-                                if headers:
-                                    liz.setProperty('inputstream.adaptive.manifest_headers', headers)
-                                    liz.setProperty('inputstream.adaptive.stream_headers', headers)
-                            elif headers:
-                                liz.setProperty('inputstream.adaptive.common_headers', headers)
+                            liz.setProperty('inputstream', 'inputstream.ffmpeg')
                             liz.setMimeType('application/vnd.apple.mpegurl')
                             liz.setContentLookup(False)
-                            streamURL = manifest
-                            xbmc.log('KodiKaraoke: playing HLS master (video=%s, audio=%s)' % (
+                            streamURL = manifest + ('|' + headers if headers else '')
+                            xbmc.log('KodiKaraoke: playing HLS master via native FFmpeg (video=%s, audio=%s)' % (
                                 video.get('format_id'), audio.get('format_id')), xbmc.LOGINFO)
                             break
         except Exception as e:
