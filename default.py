@@ -12,6 +12,43 @@ try:
 except (ValueError, IndexError):
     kodi_version = 0  # Default to 0 if something goes wrong
 
+def EnsureFFmpegDirectEnabled():
+    import json
+    addon_id = "inputstream.ffmpegdirect"
+
+    try:
+        if not xbmc.getCondVisibility(
+                "System.HasAddon(%s)" % addon_id):
+
+            response = json.loads(xbmc.executeJSONRPC(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "Addons.SetAddonEnabled",
+                "params": {
+                    "addonid": addon_id,
+                    "enabled": True
+                },
+                "id": 1
+            })))
+
+            if response.get("result") == "OK":
+                xbmc.log(
+                    "YouTube Lite: FFmpeg Direct enabled",
+                    xbmc.LOGINFO
+                )
+
+        return xbmc.getCondVisibility(
+            "System.AddonIsEnabled(%s)" % addon_id
+        )
+
+    except Exception as e:
+        xbmc.log(
+            "YouTube Lite: FFmpeg Direct unavailable: " + str(e),
+            xbmc.LOGWARNING
+        )
+        return False
+
+FFMPEG_DIRECT_AVAILABLE = EnsureFFmpegDirectEnabled()
+
 # Define all our methods and functions
 
 # NOT USED
@@ -759,16 +796,26 @@ def PlayYouTube(name,url,iconimage):
                                           and f.get('acodec') != 'none'), None)
                             if video is None or audio is None:
                                 continue
-                            # Use Kodi's native FFmpeg HLS demuxer to avoid ISA audio-reader startup stalls on YouTube HLS.
+                            # Use FFmpeg Direct's manifest fast-open path to avoid Kodi's redundant HLS demuxer open at startup.
                             headers = urllib.parse.urlencode({
                                 k: v for k, v in (video.get('http_headers') or {}).items()
                                 if k.lower() in ('user-agent', 'referer', 'origin', 'accept', 'accept-language')
                             })
-                            liz.setProperty('inputstream', 'inputstream.ffmpeg')
+
+                            if FFMPEG_DIRECT_AVAILABLE:
+                                liz.setProperty('inputstream', 'inputstream.ffmpegdirect')
+                                liz.setProperty('inputstream.ffmpegdirect.manifest_type', 'hls')
+                                liz.setProperty('inputstream.ffmpegdirect.open_mode', 'ffmpeg')
+                                liz.setProperty('inputstream.ffmpegdirect.is_realtime_stream', 'false')
+                                xbmc.log('KodiKaraoke: Using FFmpeg Direct',xbmc.LOGINFO)
+                            else:
+                                liz.setProperty('inputstream', 'inputstream.ffmpeg')
+                                xbmc.log('KodiKaraoke: Using native FFmpeg fallback',xbmc.LOGINFO)
+
                             liz.setMimeType('application/vnd.apple.mpegurl')
                             liz.setContentLookup(False)
                             streamURL = manifest + ('|' + headers if headers else '')
-                            xbmc.log('KodiKaraoke: playing HLS master via native FFmpeg (video=%s, audio=%s)' % (
+                            xbmc.log('KodiKaraoke: playing HLS master (video=%s, audio=%s)' % (
                                 video.get('format_id'), audio.get('format_id')), xbmc.LOGINFO)
                             break
         except Exception as e:
