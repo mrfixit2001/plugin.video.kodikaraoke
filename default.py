@@ -6,48 +6,16 @@
 # Import required libraries
 import urllib,urllib.parse,urllib.request,re,sys,xbmcplugin,xbmcgui,xbmcaddon,xbmc,xbmcvfs,os,string
 
+import json, time
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from uuid import uuid4
+from urllib.parse import urljoin, urlsplit
+
 kodi_version = xbmc.getInfoLabel('System.BuildVersion')
 try:
     kodi_version = int(kodi_version.split(".")[0])
 except (ValueError, IndexError):
     kodi_version = 0  # Default to 0 if something goes wrong
-
-def EnsureFFmpegDirectEnabled():
-    import json
-    addon_id = "inputstream.ffmpegdirect"
-
-    try:
-        if not xbmc.getCondVisibility(
-                "System.HasAddon(%s)" % addon_id):
-
-            response = json.loads(xbmc.executeJSONRPC(json.dumps({
-                "jsonrpc": "2.0",
-                "method": "Addons.SetAddonEnabled",
-                "params": {
-                    "addonid": addon_id,
-                    "enabled": True
-                },
-                "id": 1
-            })))
-
-            if response.get("result") == "OK":
-                xbmc.log(
-                    "YouTube Lite: FFmpeg Direct enabled",
-                    xbmc.LOGINFO
-                )
-
-        return xbmc.getCondVisibility(
-            "System.AddonIsEnabled(%s)" % addon_id
-        )
-
-    except Exception as e:
-        xbmc.log(
-            "YouTube Lite: FFmpeg Direct unavailable: " + str(e),
-            xbmc.LOGWARNING
-        )
-        return False
-
-FFMPEG_DIRECT_AVAILABLE = EnsureFFmpegDirectEnabled()
 
 # Define all our methods and functions
 
@@ -736,6 +704,304 @@ def addLinkSF(name,url,iconimage,showcontext=True,split=None):
     xbmcplugin.addSortMethod(int(sys.argv[1]), xbmcplugin.SORT_METHOD_LABEL)
 
 
+# Internal playback quality and FFmpeg Direct helpers.
+def GetMaxVideoHeight():
+    try:
+        quality = (ADDON.getSetting('video_quality') or '').strip().lower()
+    except (RuntimeError, ValueError):
+        quality = ''
+    return {'sd': 480, '720p': 720, '1080p': 1080, 'max': None,
+            '0': 480, '1': 720, '2': 1080, '3': None}.get(quality, 1080)
+
+
+def EnsureFFmpegDirectEnabled():
+    addon_id = 'inputstream.ffmpegdirect'
+
+    def rpc(method, params):
+        return json.loads(xbmc.executeJSONRPC(json.dumps({
+            'jsonrpc': '2.0', 'method': method, 'params': params, 'id': 1
+        })))
+
+    try:
+        params = {'addonid': addon_id, 'properties': ['enabled']}
+        details = rpc('Addons.GetAddonDetails', params).get('result', {}).get('addon')
+        if not details:
+            return False
+        if details.get('enabled') is True:
+            return True
+        rpc('Addons.SetAddonEnabled', {'addonid': addon_id, 'enabled': True})
+        details = rpc('Addons.GetAddonDetails', params).get('result', {}).get('addon', {})
+        return details.get('enabled') is True
+    except Exception:
+        return False
+
+
+_ATTR = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
+_AUDIO = ('mp4a', 'ac-3', 'ec-3', 'opus', 'flac', 'alac', 'aac', 'mp3')
+
+
+def _attrs(line):
+    return dict(_ATTR.findall(line.split(':', 1)[1]))
+
+
+def _value(attrs, key, default=''):
+    return attrs.get(key, default).strip('"')
+
+
+def _tag(name, attrs):
+    return name + ':' + ','.join(k + '=' + v for k, v in attrs.items())
+
+
+def _remote(base, uri):
+    url = urljoin(base, uri)
+    if ('{$' in url or any(c in url for c in '\r\n"')
+            or urlsplit(url).scheme not in ('http', 'https')
+            or not urlsplit(url).netloc):
+        raise ValueError('Unsupported HLS URI')
+    return url
+
+
+def _number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def select_master(text, base, max_height=None):
+    """Return (score, filtered master, selected video URL, audio URL).
+    Read the authoritative AUDIO group from the actual master, not format order.
+    """
+    lines = [s.strip() for s in text.lstrip('\ufeff').splitlines() if s.strip()]
+    if not lines or lines[0] != '#EXTM3U':
+        raise ValueError('Not an HLS manifest')
+    if any(s.startswith(('#EXT-X-SESSION-KEY:', '#EXT-X-DEFINE:')) for s in lines):
+        raise ValueError('Unsupported HLS master features')
+    groups = {}
+    for line in lines:
+        if line.startswith('#EXT-X-MEDIA:'):
+            attrs = _attrs(line)
+            if _value(attrs, 'TYPE') == 'AUDIO':
+                groups.setdefault(_value(attrs, 'GROUP-ID'), []).append(attrs)
+    candidates = []
+    pending = None
+    for line in lines:
+        if line.startswith('#EXT-X-STREAM-INF:'):
+            pending = _attrs(line)
+        elif line.startswith('#'):
+            continue
+        elif pending is not None:
+            attrs, pending = pending, None
+            res = re.fullmatch(r'(\d+)[xX](\d+)', _value(attrs, 'RESOLUTION'))
+            if not res or not _number(_value(attrs, 'BANDWIDTH')) or 'VIDEO' in attrs:
+                continue
+            width, height = map(int, res.groups())
+            if not width or not height or (max_height is not None and height > max_height):
+                continue
+            video_url = _remote(base, line)
+            audio = None
+            audio_url = None
+            group = _value(attrs, 'AUDIO')
+            if group:
+                # Preserve the source's default/original audio preference.
+                members = groups.get(group, [])
+                if not members:
+                    continue
+                audio = max(members, key=lambda a: (
+                    _value(a, 'DEFAULT') == 'YES',
+                    _value(a, 'AUTOSELECT') == 'YES',
+                    'describes-video' not in _value(a, 'CHARACTERISTICS'))).copy()
+                if 'URI' in audio:
+                    audio_url = _remote(base, _value(audio, 'URI'))
+                    audio['URI'] = '"' + audio_url + '"'
+                # Only one rendition remains in this group.
+                audio['DEFAULT'] = audio['AUTOSELECT'] = 'YES'
+            elif not any(c.strip().lower().startswith(_AUDIO)
+                         for c in _value(attrs, 'CODECS').split(',')):
+                # A video-only variant with no audio group cannot be played safely.
+                continue
+            # Do not leave references to omitted subtitle or caption groups.
+            attrs.pop('SUBTITLES', None)
+            if 'CLOSED-CAPTIONS' in attrs:
+                attrs['CLOSED-CAPTIONS'] = 'NONE'
+            score = (height, width, _number(_value(attrs, 'FRAME-RATE')),
+                     _number(_value(attrs, 'AVERAGE-BANDWIDTH') or _value(attrs, 'BANDWIDTH')))
+            candidates.append((score, attrs, video_url, audio, audio_url))
+    if not candidates:
+        raise ValueError('No video rendition with associated audio')
+    score, attrs, video_url, audio, audio_url = max(candidates, key=lambda c: c[0])
+    output = ['#EXTM3U']
+    output.extend(s for s in lines if s.startswith('#EXT-X-VERSION:')
+                  or s == '#EXT-X-INDEPENDENT-SEGMENTS')
+    if audio is not None:
+        output.append(_tag('#EXT-X-MEDIA', audio))
+    output.extend((_tag('#EXT-X-STREAM-INF', attrs), video_url))
+    return score, '\n'.join(output) + '\n', video_url, audio_url
+
+
+def find_highest_hls(ydl, info, max_height):
+    """Fetch and rank masters using the existing yt-dlp session."""
+    from yt_dlp.networking import Request
+    masters = {}
+    for fmt in info.get('formats') or []:
+        master = fmt.get('manifest_url')
+        if (fmt.get('protocol') in ('m3u8', 'm3u8_native')
+                and master and master.startswith(('https://', 'http://'))
+                and fmt.get('url') and not fmt.get('has_drm')):
+            masters.setdefault(master, fmt.get('http_headers') or info.get('http_headers') or {})
+    if not masters:
+        raise ValueError('No HLS master in extracted formats')
+    best = None
+    for master, headers in masters.items():
+        try:
+            with ydl.urlopen(Request(master, headers=headers)) as response:
+                data = response.read(2 * 1024 * 1024 + 1)
+                if len(data) > 2 * 1024 * 1024:
+                    raise ValueError('HLS master too large')
+                candidate = select_master(data.decode('utf-8-sig'), response.url, max_height) + (headers,)
+            if best is None or candidate[0] > best[0]:
+                best = candidate
+        except Exception:
+            # Try the other extracted masters if present; don't log signed URLs.
+            continue
+    if best is None:
+        raise ValueError('Could not select a valid HLS master')
+    return best
+
+
+def open_selected_hls(candidate):
+    """Serve only the selected master on loopback, not the video segments."""
+    score, playlist, video_url, audio_url, headers = candidate
+    body = playlist.encode('utf-8')
+    route = '/' + uuid4().hex + '.m3u8'
+
+    class ManifestServer(HTTPServer):
+        def get_request(self):
+            sock, addr = super().get_request()
+            sock.settimeout(2)
+            return sock, addr
+
+    class ManifestHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, include_body):
+            if self.path != route:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/vnd.apple.mpegurl')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            if include_body:
+                self.wfile.write(body)
+            self.server.served += 1
+            self.close_connection = True
+
+        def do_GET(self):
+            self._send(True)
+
+        def do_HEAD(self):
+            self._send(False)
+
+    server = ManifestServer(('127.0.0.1', 0), ManifestHandler)
+    server.timeout = 0.25
+    server.served = 0
+    url = 'http://127.0.0.1:%d%s' % (server.server_port, route)
+    # Use the same HTTP header forwarding as the original remote HLS path.
+    # Never forward authentication/cookie headers to the local endpoint.
+    options = urllib.parse.urlencode({k: v for k, v in headers.items()
+        if k.lower() in ('user-agent', 'referer', 'origin', 'accept', 'accept-language')})
+    return server, url, url + ('|' + options if options else '')
+
+
+def serve_selected_hls(server, url, monitor, player):
+    """Keep the tiny master available during playback/reopen; release on stop."""
+    start = time.monotonic()
+    last_playing = None
+    try:
+        while not monitor.abortRequested():
+            server.handle_request()
+            now = time.monotonic()
+            try:
+                playing = (player.isPlayingVideo() and
+                           player.getPlayingFile().split('|', 1)[0] == url)
+            except Exception:
+                playing = False
+            if playing:
+                last_playing = now
+            elif last_playing is not None and now - last_playing > 5:
+                break
+            elif last_playing is None and now - start > 60:
+                break
+    finally:
+        server.server_close()
+        xbmc.log('Kodi Karaoke: HLS endpoint closed (requests=%d)' % server.served, xbmc.LOGINFO)
+
+
+def _direct_score(fmt):
+    return (_number(fmt.get('height')), _number(fmt.get('width')),
+            _number(fmt.get('fps')), _number(fmt.get('tbr')))
+
+
+def _best_direct(info, max_height):
+    candidates = []
+    for fmt in (info.get('formats') or []) + [info]:
+        if (fmt.get('protocol') not in ('http', 'https')
+                or not (fmt.get('url') or '').startswith(('http://', 'https://'))
+                or fmt.get('has_drm')
+                or fmt.get('vcodec') in (None, 'none')
+                or fmt.get('acodec') in (None, 'none')):
+            continue
+        height = _number(fmt.get('height'))
+        if height <= 0 or (max_height is not None and height > max_height):
+            continue
+        candidates.append(fmt)
+    return max(candidates, key=_direct_score) if candidates else None
+
+
+def _resolve_internal(url, max_height):
+    import yt_dlp as youtube_dl
+    selector = 'best' if max_height is None else 'best[height<=%d]' % max_height
+    direct = None
+    hls = None
+    # Retain default extraction and visionOS fallback, but probe the fallback
+    # if a lower-resolution direct result would otherwise hide better HLS.
+    for client in (None, 'visionos'):
+        opts = {'format': selector, 'ignore_no_formats_error': True}
+        if client:
+            opts['extractor_args'] = {'youtube': {'player_client': [client]}}
+        try:
+            with youtube_dl.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False) or {}
+                candidate = _best_direct(info, max_height)
+                if candidate and (direct is None or _direct_score(candidate) > _direct_score(direct)):
+                    direct = candidate
+                # A direct stream at the ceiling wins; avoid an unnecessary HLS request.
+                if direct and max_height is not None and _direct_score(direct)[0] == max_height:
+                    break
+                try:
+                    candidate = find_highest_hls(ydl, info, max_height)
+                    if hls is None or candidate[0] > hls[0]:
+                        hls = candidate
+                except Exception as e:
+                    xbmc.log('Kodi Karaoke: %s HLS selection unavailable (%s)' % (
+                        client or 'default', type(e).__name__), xbmc.LOGDEBUG)
+        except Exception as e:
+            xbmc.log('Kodi Karaoke: %s extraction failed (%s)' % (
+                client or 'default', type(e).__name__), xbmc.LOGWARNING)
+        if max_height is not None and hls and hls[0][0] == max_height:
+            break
+    # Prefer direct playback at equal height; it avoids HLS overhead.
+    if hls and (direct is None or hls[0][0] > _direct_score(direct)[0]):
+        return hls, hls[0][1], hls[0][0], True
+    if direct:
+        return direct['url'], int(_number(direct.get('width'))), int(_number(direct.get('height'))), False
+    return '', 0, 0, False
+
+
 def PlayYouTube(name,url,iconimage):
     url = 'https://www.youtube.com/watch?v=%s'% url
     print("Kodi Karaoke Playing: " + url)
@@ -745,7 +1011,7 @@ def PlayYouTube(name,url,iconimage):
     liz.setArt({'thumb':iconimage})
 
     if kodi_version < 20:
-        liz.setInfo( type="Video", infoLabels={ "Title": name } )
+        liz.setInfo(type='Video', infoLabels={'Title':name})
     else:
         tags = liz.getVideoInfoTag()
         tags.setTitle(name)
@@ -755,77 +1021,50 @@ def PlayYouTube(name,url,iconimage):
         youtube='plugin://plugin.video.youtube/play/?video_id=%s'% url
         liz.setPath(str(youtube))
     else:
-        import yt_dlp as youtube_dl
-        streamURL = ""
-        try:
-            with youtube_dl.YoutubeDL({'format':'best', 'ignore_no_formats_error':'true'}) as ydl:
-                info = ydl.extract_info(url, download=False)
-                if 'url' in info:
-                    streamURL = info['url']
-            if not streamURL:
-                print("KodiKaraoke: no stream URL; trying visionos fallback")
-                with youtube_dl.YoutubeDL({
-                    'format': 'best',
-                    'ignore_no_formats_error': 'true',
-                    'extractor_args': {'youtube': {'player_client': ['visionos']}},
-                }) as ydl:
-                    info = ydl.extract_info(url, download=False)
-                    info = info or {}
-                    streamURL = info.get('url') or ""
-                    if info.get('vcodec') == 'none' or info.get('acodec') == 'none':
-                        streamURL = ""
-                    if not streamURL:
-                        # HLS can expose separate audio/video renditions. Kodi
-                        # must receive their shared master, not an individual track.
-                        manifests = {}
-                        for fmt in info.get('formats') or []:
-                            manifest = fmt.get('manifest_url')
-                            if (fmt.get('protocol') not in ('m3u8', 'm3u8_native')
-                                    or not manifest or not manifest.startswith(('https://', 'http://'))
-                                    or not fmt.get('url') or fmt.get('has_drm')):
-                                continue
-                            manifests.setdefault(manifest, []).append(fmt)
-                        xbmc.log('KodiKaraoke: visionos formats: ' + ', '.join(
-                            '%s:%s:%s/%s' % (f.get('format_id'), f.get('protocol'),
-                                            f.get('vcodec'), f.get('acodec'))
-                            for f in info.get('formats') or []), xbmc.LOGINFO)
-                        for manifest, formats in manifests.items():
-                            video = next((f for f in reversed(formats)
-                                          if f.get('vcodec') not in (None, 'none')), None)
-                            audio = next((f for f in formats if f.get('vcodec') == 'none'
-                                          and f.get('acodec') != 'none'), None)
-                            if video is None or audio is None:
-                                continue
-                            # Use FFmpeg Direct's manifest fast-open path to avoid Kodi's redundant HLS demuxer open at startup.
-                            headers = urllib.parse.urlencode({
-                                k: v for k, v in (video.get('http_headers') or {}).items()
-                                if k.lower() in ('user-agent', 'referer', 'origin', 'accept', 'accept-language')
-                            })
-
-                            if FFMPEG_DIRECT_AVAILABLE:
-                                liz.setProperty('inputstream', 'inputstream.ffmpegdirect')
-                                liz.setProperty('inputstream.ffmpegdirect.manifest_type', 'hls')
-                                liz.setProperty('inputstream.ffmpegdirect.open_mode', 'ffmpeg')
-                                liz.setProperty('inputstream.ffmpegdirect.is_realtime_stream', 'false')
-                                xbmc.log('KodiKaraoke: Using FFmpeg Direct',xbmc.LOGINFO)
-                            else:
-                                liz.setProperty('inputstream', 'inputstream.ffmpeg')
-                                xbmc.log('KodiKaraoke: Using native FFmpeg fallback',xbmc.LOGINFO)
-
-                            liz.setMimeType('application/vnd.apple.mpegurl')
-                            liz.setContentLookup(False)
-                            streamURL = manifest + ('|' + headers if headers else '')
-                            xbmc.log('KodiKaraoke: playing HLS master (video=%s, audio=%s)' % (
-                                video.get('format_id'), audio.get('format_id')), xbmc.LOGINFO)
-                            break
-        except Exception as e:
-            print("DEBUG: YoutubeDL ERROR:", str(e))
-
-        if streamURL == "":
+        max_height = GetMaxVideoHeight()
+        xbmc.log('Kodi Karaoke: maximum video quality: %s' % (
+            'Max' if max_height is None else '%dp' % max_height), xbmc.LOGINFO)
+        streamURL, width, height, is_hls = _resolve_internal(url, max_height)
+        if not streamURL:
             xbmc.executebuiltin('Notification('+name+',Failed to Play,2000,' + os.path.join(ADDON.getAddonInfo('path'), 'icon.png') + ')')
+            xbmcplugin.setResolvedUrl(int(sys.argv[1]), False, liz)
+            return
+        if is_hls:
+            server = None
+            try:
+                monitor, player = xbmc.Monitor(), xbmc.Player()
+                server, local_url, streamURL = open_selected_hls(streamURL)
+            except Exception as e:
+                if server is not None:
+                    server.server_close()
+                xbmc.log('Kodi Karaoke: HLS endpoint failed (%s)' % type(e).__name__, xbmc.LOGERROR)
+                xbmcplugin.setResolvedUrl(int(sys.argv[1]), False, liz)
+                return
+            if FFMPEG_DIRECT_AVAILABLE:
+                liz.setProperty('inputstream', 'inputstream.ffmpegdirect')
+                liz.setProperty('inputstream.ffmpegdirect.manifest_type', 'hls')
+                liz.setProperty('inputstream.ffmpegdirect.open_mode', 'ffmpeg')
+                liz.setProperty('inputstream.ffmpegdirect.is_realtime_stream', 'false')
+                engine = 'FFmpeg Direct'
+            else:
+                liz.setProperty('inputstream', 'inputstream.ffmpeg')
+                engine = 'native FFmpeg'
+            liz.setMimeType('application/vnd.apple.mpegurl')
+            liz.setContentLookup(False)
         else:
-            liz.setProperty("IsPlayable","true")
-            liz.setPath(streamURL)
+            engine = 'direct A/V'
+        xbmc.log('Kodi Karaoke: selected %dx%d via %s' % (width, height, engine), xbmc.LOGINFO)
+        liz.setProperty("IsPlayable", "true")
+        liz.setPath(streamURL)
+        if is_hls:
+            xbmc.log('Kodi Karaoke: resolving filtered HTTP HLS master', xbmc.LOGINFO)
+            try:
+                xbmcplugin.setResolvedUrl(int(sys.argv[1]), True, liz)
+            except Exception:
+                server.server_close()
+                raise
+            serve_selected_hls(server, local_url, monitor, player)
+            return
 
     xbmcplugin.setResolvedUrl(int(sys.argv[1]), True, liz)
 
@@ -866,6 +1105,7 @@ updateScreen=False
 cacheList=False
 
 ADDON = xbmcaddon.Addon(id='plugin.video.kodikaraoke')
+FFMPEG_DIRECT_AVAILABLE = EnsureFFmpegDirectEnabled()
 sfdownloads= xbmcvfs.translatePath(os.path.join(ADDON.getSetting('sfdownloads'),''))
 db_dir = os.path.join(xbmcvfs.translatePath("special://database"), 'Karaoke.db')
 
@@ -1082,10 +1322,9 @@ elif mode == 5003:
 
 elif mode ==6003:
     PlayYouTube(name,url,iconimage)
-    setView('VIDEO')
-    cacheList=True
 
 elif mode == 99:
     PlayListHandler(url)
 
-xbmcplugin.endOfDirectory(int(sys.argv[1]), cacheToDisc=cacheList, updateListing=updateScreen)
+if mode != 6003:
+    xbmcplugin.endOfDirectory(int(sys.argv[1]), cacheToDisc=cacheList, updateListing=updateScreen)
